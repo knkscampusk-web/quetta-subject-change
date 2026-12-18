@@ -24,7 +24,9 @@ import {
 import { buildIndex, matchSlots } from "./matcher.js";
 
 export const PUBLIC_KEYS = ["bundles", "periods", "hiddenCourses", "courseStatus", "videoOk", "features",
-  "introMsg", "noticeMsg", "closedMsg", "noBundleMsg", "sameTimeMsg"];
+  "introMsg", "noticeMsg", "closedMsg", "noBundleMsg", "sameTimeMsg", "studentGate", "gateMsg"];
+// 학생 페이지 스위치(v7): open 열기 / view 보기만 / closed 닫기 — public 문서 맨 위 gate 칸에도 써서 보안 규칙이 읽음
+export const GATES = ["open", "view", "closed"];
 export const SHARED_KEYS = ["phrases", "lists", "classMath", "mathTeachers", "lncTeachers", "crossProxy", "hiddenSubjects"];
 export const PRIVATE_KEYS = ["staff", "accounts"];
 // 반별 수학담임 → 그 반 학생의 hrMath (Apps Script v5 와 같은 계산: 반 전체 → 반 글자, 'm-' 붙임)
@@ -155,12 +157,16 @@ export function createStore(db, { defaults, who, onError, onRemoteChange, onConf
     derived: null, derivedKey: "", reqParts: {}, memoParts: {}, reqs: {}, memos: {} };
   const written = { pub: "", shared: "", priv: "", phr: "" };
   const unsubs = [];
-  let resolveReady;
-  const ready = new Promise((r) => { resolveReady = r; });
+  let resolveReady, rejectReady, settled = false;
+  const ready = new Promise((r, j) => { resolveReady = r; rejectReady = j; });
   const seen = { pub: false, shared: student, priv: !admin, phr: admin || student, reqs: !withRequests, memos: !withRequests || student };
-  const maybeReady = () => { if (Object.values(seen).every(Boolean)) resolveReady(); };
+  const maybeReady = () => { if (!settled && Object.values(seen).every(Boolean)) { settled = true; resolveReady(); } };
   const parse = (snap) => { try { return snap.exists() && snap.data().json ? JSON.parse(snap.data().json) : {}; } catch { return {}; } };
-  const err = (what) => (e) => onError?.(new Error(`${what}을(를) 읽지 못했습니다 (${e.code || e.message})`));
+  // 읽기가 거부되면: 처음 불러오는 중이면 ready 를 실패로 끝냄(화면이 '불러오는 중'에 멈추지 않게), 그 뒤면 오류 안내
+  const err = (what) => (e) => {
+    const x = Object.assign(new Error(`${what}을(를) 읽지 못했습니다 (${e.code || e.message})`), { code: e.code });
+    if (!settled) { settled = true; rejectReady(x); } else onError?.(x);
+  };
   const watchDoc = (ref, key, label) => unsubs.push(onSnapshot(ref, (s) => {
     const v = parse(s); const changed = seen[key] && JSON.stringify(v) !== written[key];
     st[key] = v; if (key === "shared") st.sharedExists = s.exists();
@@ -222,6 +228,10 @@ export function createStore(db, { defaults, who, onError, onRemoteChange, onConf
   }
 
   const clone = (v) => JSON.parse(JSON.stringify(v || {}));
+  function gateInfo() {
+    const s = (st.pub || {}).settings || {};
+    return { gate: GATES.includes(s.studentGate) ? s.studentGate : "open", msg: s.gateMsg || "" };
+  }
   function getData() {
     const base = emptyData(defaults);
     const pub = st.pub || {}, shared = st.shared || {}, priv = st.priv || {};
@@ -241,6 +251,8 @@ export function createStore(db, { defaults, who, onError, onRemoteChange, onConf
       data.settings.lncTeachers = hl ? [hl.slice(2)] : [];
       data.settings.classMath = hm && me.cls ? { [String(me.cls).charAt(0)]: hm } : {};
       data.settings.lists = (pub.settings?.listsMeta || []).map((m) => ({ ...m, ids: (me.lists || []).includes(m.id) ? [sid] : [] }));
+      // 스위치 '보기만': 신청 기간을 모두 닫힌 것으로 보여 줌 (취소 버튼은 화면에서 숨김, 보안 규칙도 막음)
+      if (gateInfo().gate !== "open") data.settings.periods = (data.settings.periods || []).map((p) => ({ ...p, force: "closed" }));
     }
     data.students = clone(students(data.courses).students);
     if (withRequests) {
@@ -267,7 +279,8 @@ export function createStore(db, { defaults, who, onError, onRemoteChange, onConf
     const b = writeBatch(db);
     let n = 0;
     const meta = { updatedAt: serverTimestamp(), updatedBy: who || "" };
-    if (j.pub !== JSON.stringify(st.pub || {})) { b.set(doc(db, "sc_config", "public"), { json: j.pub, ...meta }); n++; }
+    const gate = GATES.includes(data.settings.studentGate) ? data.settings.studentGate : "open";
+    if (j.pub !== JSON.stringify(st.pub || {})) { b.set(doc(db, "sc_config", "public"), { json: j.pub, gate, ...meta }); n++; }
     if (j.shared !== JSON.stringify(st.shared || {}) || !st.sharedExists) { b.set(doc(db, "sc_config", "shared"), { json: j.shared, ...meta }); n++; }
     if (j.priv !== JSON.stringify(st.priv || {})) {
       b.set(doc(db, "sc_config", "private"), { json: j.priv, classMath: data.settings.classMath || {}, ...meta }); n++;
@@ -373,7 +386,7 @@ export function createStore(db, { defaults, who, onError, onRemoteChange, onConf
   }
 
   return {
-    ready, getData, saveData, loadStudents, syncStudents: () => syncStudents(),
+    ready, getData, saveData, loadStudents, syncStudents: () => syncStudents(), gateInfo,
     studentInfo: () => ({ count: Object.values(st.raw).filter((s) => !s.inactive).length, at: st.studentsAt, unmatched: st.derived?.unmatched || 0 }),
     close() { unsubs.forEach((u) => u()); },
   };

@@ -6,7 +6,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, signInWithCustomToken, signOut, setPersistence, browserSessionPersistence, onAuthStateChanged }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { getFirestore } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getFirestore, doc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig, tokenUrl } from "../config.js";
 import { createEngine } from "./engine.js";
 import { ENGINE_CSS } from "./engine-css.js";
@@ -30,6 +30,11 @@ const SHELL = `
 
 const $ = (id) => document.getElementById(id);
 const SID_RE = /^[0-9A-Za-z_-]{1,20}$/;
+// 학생 페이지 스위치 (행정실이 과목 변경 › 설정에서 바꿈, 보안 규칙 v7 도 같은 값을 확인)
+const GATE_MSG = {
+  view: "지금은 과목 변경 신청·취소를 잠시 멈췄습니다. 내 신청 현황은 볼 수 있어요.",
+  closed: "지금은 과목 변경 신청 페이지를 점검하고 있습니다. 잠시 후 다시 들어와 주세요.",
+};
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
@@ -76,24 +81,53 @@ async function login(sid) {
   }
 }
 
+// 스위치 지켜보기: 닫기면 안내만, 다시 열리면 화면을 새로 그림
+let gateNow = "", gateUnsub = null;
+function watchGate(sid) {
+  if (gateUnsub) return;
+  gateUnsub = onSnapshot(doc(db, "sc_config", "public"), (snap) => {
+    let set = {};
+    try { set = JSON.parse(snap.data()?.json || "{}").settings || {}; } catch {}
+    const g = ["open", "view", "closed"].includes(snap.data()?.gate) ? snap.data().gate : "open";
+    const msg = set.gateMsg || GATE_MSG[g] || "";
+    const was = gateNow; gateNow = g;
+    $("gateBar").hidden = g !== "view"; $("gateBar").textContent = g === "view" ? msg : "";
+    if (g === "closed") {
+      $("login").hidden = true; $("main").hidden = false; $("who").hidden = false; $("whoText").textContent = `학번 ${sid}`;
+      store?.close(); store = null; engine = null;
+      $("host").innerHTML = ""; $("host").hidden = true; $("err").hidden = true; $("remote").hidden = true;
+      $("closed").hidden = false; $("closedMsg").textContent = msg;
+    } else if (was === "closed" || !store) {
+      $("closed").hidden = true; $("host").hidden = false;
+      open(sid);
+    } else engine?.reload();
+  }, () => { /* 공개 설정을 못 읽으면 기존 화면 그대로 */ if (!store) open(sid); });
+}
+
 async function open(sid) {
   $("login").hidden = true; $("main").hidden = false; $("who").hidden = false;
   $("whoText").textContent = `학번 ${sid}`;
-  const showErr = (e) => { $("err").hidden = false; $("err").textContent = e.message; };
+  if (store) return;
+  const showErr = (e) => { if (gateNow === "closed") return; $("err").hidden = false; $("err").textContent = e.message; };
   store = createStore(db, {
     defaults: DEFAULTS, who: auth.currentUser.uid, role: "student", sid, withRequests: true, onError: showErr,
     onRemoteChange: () => { if (engine) engine.reload(); },
     onConflict: () => { showErr(new Error("신청 상태가 그 사이 바뀌어 저장하지 않았습니다. 최신 상태로 다시 보여 드립니다.")); engine?.reload(); },
   });
+  const mine = store;
   try {
     await Promise.all([store.ready, store.loadStudents()]);
-  } catch (e) { showErr(new Error(`정보를 읽지 못했습니다 (${e.code || e.message}).`)); return; }
+  } catch (e) { if (store === mine) showErr(new Error(`정보를 읽지 못했습니다 (${e.code || e.message}).`)); return; }
+  if (store !== mine) return;   // 불러오는 사이 '닫기'로 바뀜
   if (!store.studentInfo().count) { showErr(new Error("학생 정보를 찾을 수 없습니다. 행정실에 문의해 주세요.")); return; }
-  const host = $("host");
-  const shadow = host.shadowRoot || host.attachShadow({ mode: "open" });
+  // 다시 열릴 때마다 화면 자리를 새로 만듦 (이전 화면의 클릭 처리가 남지 않게)
+  const host = document.createElement("div"); host.id = "host";
+  $("host").replaceWith(host);
+  const shadow = host.attachShadow({ mode: "open" });
   shadow.innerHTML = `<style>${ENGINE_CSS}</style>${SHELL}`;
   engine = createEngine({
     root: shadow, role: "student", sid,
+    readOnly: () => gateNow !== "open",   // 보기만: 신청 취소 버튼 숨김
     getData: () => store.getData(),
     saveData: (d) => { store.saveData(d); },
     emptyData: () => store.getData(),
@@ -111,5 +145,5 @@ if (q && SID_RE.test(q)) $("sid").value = q;
 
 onAuthStateChanged(auth, (u) => {
   const sid = u?.uid?.startsWith("st_") ? u.uid.slice(3) : "";
-  if (sid && !engine) open(sid);
+  if (sid) watchGate(sid);
 });

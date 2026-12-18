@@ -10,4 +10,4 @@ export const firebaseConfig = {
   messagingSenderId: "10703872825",
   appId: "1:10703872825:web:f1dd28f38af1b29d1d3ee8",
 };
-export const tokenUrl = "";
+export const tokenUrl = "https://script.google.com/macros/s/AKfycbxtl9_8xjeZLXZyqgJZih1pF5Qe6kUeL3hjf8cGAfxVc7rlD_3TSWMQnJs2ADenXYlphA/exec";

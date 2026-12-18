@@ -26,7 +26,8 @@ let data;
 var appReady = false;
 function load() {
   data = env.getData() || seed();
-  try { data.currentStaff = sessionStorage.getItem(STORE_KEY + ":staff") || ""; } catch { data.currentStaff = ""; } // 처리 담당자는 이 창에서만 기억
+  if (env.staffName) data.currentStaff = env.staffName; // 개인 계정: 로그인한 사람
+  else try { data.currentStaff = sessionStorage.getItem(STORE_KEY + ":staff") || ""; } catch { data.currentStaff = ""; } // 공용 계정: 이 창에서만 기억
   syncMathHR();
   if (!Array.isArray(data.settings.hiddenCourses)) { // 예전 '숨길 과목'(과목 이름 단위)을 수업 단위로 옮김
     const subs = new Set(data.settings.hiddenSubjects || []);
@@ -535,7 +536,7 @@ function cardHTML(r, mode, compact = false) {
 
   let actions = "";
   const cancelable = F("studentCancel") && (r.status === "pending_homeroom" || (r.status === "pending_admin" && r.skipped) || r.status === "waitlist");
-  if (mode === "student" && cancelable) actions = `<div class="actions"><div class="row"><button class="btn btn-ghost" data-act="cancel" data-id="${r.id}" data-status="${r.status}">신청 취소</button></div></div>`;
+  if (mode === "student" && cancelable && !(env.readOnly && env.readOnly())) actions = `<div class="actions"><div class="row"><button class="btn btn-ghost" data-act="cancel" data-id="${r.id}" data-status="${r.status}">신청 취소</button></div></div>`;
   if (mode === "homeroom" && r.status === "pending_homeroom" && r.homeroom === ui.role) actions = actionBox(r, "homeroom");
   if (mode === "admin" && r.status === "waitlist") actions = actionBox(r, "admin");
   if (mode === "admin" && r.status === "pending_admin") actions = actionBox(r, "admin");
@@ -943,7 +944,7 @@ function renderAdmin() {
   $app.innerHTML = `<div class="page">
     <section class="intro adm-head"><h1>과목 변경 처리</h1><button class="btn btn-ghost" data-act="tab" data-tab="settings"><i data-lucide="settings"></i>설정</button></section>
     <div class="adm-tabs">${tabsHTML(tabs)}
-      <label class="staff-pick ${data.currentStaff ? "" : "missing"}" id="staffPick">처리 담당자<select id="staff"><option value="">선택하세요</option>${data.settings.staff.map((n) => `<option ${n === data.currentStaff ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label></div>
+      ${env.staffName ? `<span class="staff-pick" id="staffPick">처리 담당자 <b>${esc(env.staffName)}</b></span>` : `<label class="staff-pick ${data.currentStaff ? "" : "missing"}" id="staffPick">처리 담당자<select id="staff"><option value="">선택하세요</option>${data.settings.staff.map((n) => `<option ${n === data.currentStaff ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label>`}</div>
     ${body}</div>`;
 }
 

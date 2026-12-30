@@ -94,7 +94,7 @@ export function splitRequest(r) {
   for (const k of ["heldBy", "history", "adminDecision", "homeroomDecision", "proxyBy"]) if (r[k] !== undefined) priv[k] = r[k];
   const pub = {};
   for (const [k, v] of Object.entries(r)) {
-    if (TOP.includes(k) || ["id", "ruleId", "periodId", "createdAt", "heldBy", "_rev", "byHr"].includes(k)) continue;
+    if (TOP.includes(k) || k.startsWith("_") || ["id", "ruleId", "periodId", "createdAt", "heldBy", "byHr"].includes(k)) continue;
     pub[k] = v;
   }
   // 학생용: 행정실 담당자 이름·내부 메모를 지움
@@ -122,12 +122,23 @@ export function mergeRequest(id, top, pubJson, privJson) {
     createdAt: tsToISO(top.createdAt), ...merged };
 }
 // 행정실이 승인했지만 아직 시간표 시트(가져오기)에 반영되지 않은 변경을 학생 수강 목록에 덧씌움
-export function overlayApproved(students, requests, importedAt) {
+// 승인한 변경을 학생 시간표에 덧씌움 — 시각이 아니라 '가져온 데이터에 실제로 들어갔는지'로 판단
+//  · sheetReflectedAt 이 있는 신청: 예전에 시트 반영을 확인함 → 덧씌우지 않음 (나중에 DSA에서 되돌린 경우 보호)
+//  · 가져온 데이터에 이미 바뀐 수업이 있음(또는 바꾸기 전 수업이 없음): 반영 완료 → 덧씌우지 않고 reflected 로 돌려줌
+//  · 아직 바꾸기 전 수업이 그대로: 덧씌우고 _sheetPending 표시 (행정실 화면에 '시간표 시트 반영 전')
+export function overlayApproved(students, requests) {
+  const base = Object.fromEntries(Object.entries(students).map(([sid, s]) => [sid, { courses: [...(s.courses || [])], video: [...(s.video || [])] }]));
+  const reflected = [];
   for (const r of requests) {
-    if (r.status !== "approved" || !r.adminDecision?.at) continue;
-    const st = students[r.student]; if (!st) continue;
-    const imp = importedAt[r.student] || "";
-    if (imp && r.adminDecision.at <= imp) continue;
+    delete r._sheetPending;
+    if (r.status !== "approved" || !r.adminDecision?.at || r.sheetReflectedAt) continue;
+    const st = students[r.student], b = base[r.student]; if (!st || !b) continue;
+    const hasFrom = !!r.from && b.courses.includes(r.from);
+    const done = r.assignedMode === "자습" ? !hasFrom
+      : r.assignedMode === "영상" ? (!r.to || (b.courses.includes(r.to) && b.video.includes(r.to))) && (r.from === r.to || !hasFrom)
+      : !r.to ? !hasFrom : (b.courses.includes(r.to) && (r.from === r.to || !hasFrom) && (r.from !== r.to || !b.video.includes(r.to)));
+    if (done || !hasFrom) { reflected.push(r.id); continue; }
+    r._sheetPending = true;
     st.video = (st.video || []).filter((x) => x !== r.from && x !== r.to);
     if (r.assignedMode === "자습") st.courses = st.courses.filter((id) => id !== r.from);
     else {
@@ -135,7 +146,7 @@ export function overlayApproved(students, requests, importedAt) {
       if (r.to) st.courses = st.courses.includes(r.to) ? st.courses.filter((id) => id !== r.from) : st.courses.map((id) => (id === r.from ? r.to : id));
     }
   }
-  return students;
+  return reflected;
 }
 
 // sc_students 문서 → 화면용 학생 (퇴소 표시된 학생은 뺌)
@@ -259,8 +270,8 @@ export function createStore(db, { defaults, who, onError, onRemoteChange, onConf
     data.students = clone(students(data.courses).students);
     if (withRequests) {
       data.requests = requestList();
-      const importedAt = Object.fromEntries(Object.entries(st.raw).map(([sid, s]) => [sid, tsToISO(s.importedAt)]));
-      overlayApproved(data.students, data.requests, importedAt);
+      const reflected = overlayApproved(data.students, data.requests);
+      if (admin && reflected.length) markReflected(reflected);
     }
     return data;
   }
@@ -302,7 +313,44 @@ export function createStore(db, { defaults, who, onError, onRemoteChange, onConf
       return { error: e };
     }
     const hm = await syncStudents(data.settings);
-    return { writes: n + reqResult.writes + hm };
+    const sf = await syncStaff(before.priv, before.shared, priv, shared);
+    return { writes: n + reqResult.writes + hm + sf };
+  }
+
+  // 설정 › 담임 계정 연결 → sc_staff/{이메일} (담임 화면 로그인 권한)
+  //  · 연결한 계정: role 'homeroom', hrIds = 그 이름의 L&C담임(l-)·수학담임(m-) ID
+  //  · 연결을 푼 계정: 담임 문서만 지움 (관리자 문서는 절대 바꾸거나 지우지 않음)
+  //  · 계정 목록이나 담임 명단이 바뀐 저장에서만 실행
+  async function syncStaff(oldPriv, oldShared, newPriv, newShared) {
+    const accOf = (p) => ((p || {}).settings?.accounts || []).filter((a) => a && a.email && a.name);
+    const names = (s, k) => (s || {}).settings?.[k] || [];
+    const key = (p, s) => JSON.stringify([accOf(p), names(s, "lncTeachers"), names(s, "mathTeachers")]);
+    if (key(oldPriv, oldShared) === key(newPriv, newShared)) return 0;
+    const lnc = names(newShared, "lncTeachers"), math = names(newShared, "mathTeachers");
+    const idsOf = (name) => [...(lnc.includes(name) ? ["l-" + name] : []), ...(math.includes(name) ? ["m-" + name] : [])];
+    const me = String(who || "").toLowerCase();
+    const want = new Map(accOf(newPriv).map((a) => [a.email.toLowerCase(), a.name]));
+    const gone = accOf(oldPriv).map((a) => a.email.toLowerCase()).filter((e) => !want.has(e));
+    let n = 0; const skipped = [];
+    for (const [email, name] of want) {
+      if (email === me) { skipped.push(email); continue; }
+      try {
+        const ref = doc(db, "sc_staff", email); const cur = await getDoc(ref);
+        if (cur.exists() && cur.data().role !== "homeroom") { skipped.push(email); continue; }
+        const hrIds = idsOf(name);
+        if (cur.exists() && cur.data().name === name && JSON.stringify(cur.data().hrIds || []) === JSON.stringify(hrIds)) continue;
+        await writeBatch(db).set(ref, { name, role: "homeroom", hrIds, updatedAt: serverTimestamp(), updatedBy: who || "" }).commit(); n++;
+      } catch (e) { onError?.(new Error(`담임 계정(${email}) 권한을 저장하지 못했습니다 (${e.code || e.message}).`)); }
+    }
+    for (const email of gone) {
+      if (email === me) continue;
+      try {
+        const ref = doc(db, "sc_staff", email); const cur = await getDoc(ref);
+        if (cur.exists() && cur.data().role === "homeroom") { await writeBatch(db).delete(ref).commit(); n++; }
+      } catch (e) { onError?.(new Error(`담임 계정(${email}) 권한을 지우지 못했습니다 (${e.code || e.message}).`)); }
+    }
+    if (skipped.length) onError?.(new Error(`관리자 계정이거나 지금 로그인한 계정이라 담임 권한을 만들지 않았습니다: ${skipped.join(", ")}`));
+    return n;
   }
 
   // 학생 문서의 hrMath(반별 수학담임)·lists(들어 있는 대상 명단)를 설정과 맞춤
@@ -348,10 +396,20 @@ export function createStore(db, { defaults, who, onError, onRemoteChange, onConf
   //  · 고칠 때: 트랜잭션 — 화면이 본 rev 와 서버 rev 가 같을 때만 (아니면 '이미 처리됨' 안내)
   //  · 새로 만들 때: 신청·메모를 한 번에(batch). 없는 문서는 담임·학생이 읽을 수 없어서 트랜잭션을 쓰지 않음
   //  · 작성 시각(createdAt)은 새로 만들 때 서버 시각으로 한 번만 넣고, 고칠 때는 건드리지 않음
+  // 시간표 시트에 반영된 것이 확인된 승인 신청에 sheetReflectedAt 을 남김 (행정실 화면을 열 때, 신청마다 한 번)
+  const marking = new Set();
+  function markReflected(ids) {
+    const todo = ids.filter((id) => !marking.has(id)); if (!todo.length) return;
+    todo.forEach((id) => marking.add(id));
+    const at = new Date().toISOString();
+    const list = requestList().filter((r) => todo.includes(r.id)).map((r) => ({ ...r, sheetReflectedAt: at }));
+    Promise.resolve().then(() => saveRequests(list)).catch(() => {}).finally(() => todo.forEach((id) => marking.delete(id)));
+  }
+
   async function saveRequests(list) {
     const known = Object.fromEntries(requestList().map((r) => [r.id, r]));
     // conflicts(시간 겹침)는 화면이 그때그때 다시 계산하는 값이라 그것만 바뀐 건 저장하지 않음
-    const strip = (r) => { const { _rev, conflicts, ...x } = r; return JSON.stringify(x); };
+    const strip = (r) => { const { _rev, _sheetPending, conflicts, ...x } = r; return JSON.stringify(x); };
     let writes = 0; const conflicts = [];
     for (const r of list) {
       const base = known[r.id];

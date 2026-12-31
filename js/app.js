@@ -67,7 +67,7 @@ const ERR = {
 async function login(sid) {
   if (!tokenUrl) { loginMsg("과목 변경 신청 페이지를 준비하고 있습니다. 행정실 안내를 기다려 주세요.", "info"); return; }
   if (!SID_RE.test(sid)) { loginMsg(ERR.bad_request); return; }
-  $("go").disabled = true; loginMsg("");
+  $("go").disabled = true; loginMsg(AUTO ? "시간표를 불러오는 중입니다…" : "", "info");
   try {
     const res = await fetch(`${tokenUrl}?action=token&sid=${encodeURIComponent(sid)}`);
     const body = await res.json();
@@ -139,13 +139,21 @@ $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); login($("
 // [나가기] 버튼은 없앰 (2026-12-31) — 학생은 그린티켓 메뉴에서 들어오고, 창을 닫으면 로그인도 끝남(세션 저장)
 $("refresh").addEventListener("click", () => { $("remote").hidden = true; engine?.reload(); });
 
-// 그린티켓 링크에 ?sid=학번 이 붙어 오면 칸을 채워 둠 (들어가기는 학생이 누름)
+// 그린티켓 메뉴 링크에 ?sid=학번 이 붙어 오면 학번 입력 없이 바로 들어감 (2026-12-31)
+//  학번 칸은 숨기고 '불러오는 중'만 보임 → 실패(학번 없음 등)하면 그때 학번 칸과 안내를 보여 줌
 const q = new URLSearchParams(location.search).get("sid");
-if (q && SID_RE.test(q)) $("sid").value = q;
+const AUTO = !!(q && SID_RE.test(q));
+if (AUTO) { $("sid").value = q; $("loginForm").hidden = true; loginMsg("시간표를 불러오는 중입니다…", "info"); }
+let autoTried = false, firstAuth = true;
 
 onAuthStateChanged(auth, (u) => {
   const sid = u?.uid?.startsWith("st_") ? u.uid.slice(3) : "";
-  // [나가기] 버튼이 없으므로, 링크의 학번이 지금 로그인한 학번과 다르면 자동으로 로그아웃하고 새 학번으로 들어가게 함
-  if (sid && q && SID_RE.test(q) && q !== sid) { signOut(auth); return; }
-  if (sid) watchGate(sid);
+  const restored = firstAuth; firstAuth = false;
+  // 창에 남아 있던 로그인이 링크의 학번과 다르면 로그아웃하고 새 학번으로 들어감 (학생이 직접 다른 학번을 넣은 경우는 그대로)
+  if (sid && AUTO && restored && q !== sid) { signOut(auth); return; }
+  if (sid) { watchGate(sid); return; }
+  if (AUTO && !autoTried) {
+    autoTried = true;
+    login(q).then(() => { if (!auth.currentUser) $("loginForm").hidden = false; });
+  }
 });

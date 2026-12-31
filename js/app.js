@@ -136,7 +136,7 @@ async function open(sid) {
 }
 
 $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); login($("sid").value.trim()); });
-$("logout").addEventListener("click", async () => { store?.close(); await signOut(auth); location.replace(location.pathname); });
+// [나가기] 버튼은 없앰 (2026-12-31) — 학생은 그린티켓 메뉴에서 들어오고, 창을 닫으면 로그인도 끝남(세션 저장)
 $("refresh").addEventListener("click", () => { $("remote").hidden = true; engine?.reload(); });
 
 // 그린티켓 링크에 ?sid=학번 이 붙어 오면 칸을 채워 둠 (들어가기는 학생이 누름)
@@ -145,5 +145,7 @@ if (q && SID_RE.test(q)) $("sid").value = q;
 
 onAuthStateChanged(auth, (u) => {
   const sid = u?.uid?.startsWith("st_") ? u.uid.slice(3) : "";
+  // [나가기] 버튼이 없으므로, 링크의 학번이 지금 로그인한 학번과 다르면 자동으로 로그아웃하고 새 학번으로 들어가게 함
+  if (sid && q && SID_RE.test(q) && q !== sid) { signOut(auth); return; }
   if (sid) watchGate(sid);
 });
